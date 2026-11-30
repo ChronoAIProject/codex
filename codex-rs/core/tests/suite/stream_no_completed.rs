@@ -1,5 +1,5 @@
-//! Verifies that the agent retries when the SSE stream terminates before
-//! delivering a `response.completed` event.
+//! Verifies sampling retries before output and terminal errors after output
+//! when a model stream closes before `response.completed`.
 
 use codex_core::TurnInputRequest;
 use codex_model_provider_info::ModelProviderInfo;
@@ -101,6 +101,128 @@ async fn retries_on_early_close() {
     );
 
     server.shutdown().await;
+}
+
+#[test_case::test_case(false; "after_text_delta")]
+#[test_case::test_case(true; "after_completed_item")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_after_output_does_not_retry(item_completed: bool) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut interrupted = vec![
+        responses::ev_response_created("resp_interrupted"),
+        responses::ev_message_item_added("msg_partial", ""),
+        responses::ev_output_text_delta("partial answer"),
+    ];
+    if item_completed {
+        interrupted.push(responses::ev_assistant_message(
+            "msg_partial",
+            "partial answer",
+        ));
+    }
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(interrupted),
+            responses::sse(vec![
+                responses::ev_response_created("resp_next"),
+                responses::ev_assistant_message("msg_next", "next answer"),
+                responses::ev_completed("resp_next"),
+            ]),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "answer once".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let mut deltas = String::new();
+    let mut errors = Vec::new();
+    wait_for_event(&test.codex, |event| {
+        match event {
+            EventMsg::AgentMessageContentDelta(delta) => deltas.push_str(&delta.delta),
+            EventMsg::Error(error) => errors.push(error.message.clone()),
+            _ => {}
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_eq!(deltas, "partial answer");
+    assert_eq!(
+        errors,
+        ["stream disconnected before completion: stream closed before response.completed"]
+    );
+    assert_eq!(requests.requests().len(), 1);
+
+    test.submit_turn("answer a new prompt").await?;
+    assert_eq!(requests.requests().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_close_after_output_does_not_fall_back_to_http() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_websocket_server(vec![vec![
+        vec![
+            responses::ev_response_created("prewarm"),
+            responses::ev_completed("prewarm"),
+        ],
+        vec![
+            responses::ev_response_created("resp_interrupted"),
+            responses::ev_message_item_added("msg_partial", ""),
+            responses::ev_output_text_delta("partial answer"),
+        ],
+    ]])
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "answer once".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let mut deltas = String::new();
+    let mut warnings = Vec::new();
+    let terminal = wait_for_event(&test.codex, |event| {
+        match event {
+            EventMsg::AgentMessageContentDelta(delta) => deltas.push_str(&delta.delta),
+            EventMsg::Warning(warning) => warnings.push(warning.message.clone()),
+            _ => {}
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(terminal) = terminal else {
+        unreachable!("predicate guarantees a turn terminal");
+    };
+    assert_eq!(deltas, "partial answer");
+    assert!(terminal.error.is_some());
+    assert_eq!(server.single_connection().len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| !warning.starts_with("Falling back from WebSockets"))
+    );
+    server.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

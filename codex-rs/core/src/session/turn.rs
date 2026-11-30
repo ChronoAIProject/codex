@@ -36,6 +36,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::record_sampling_content_filter_guidance;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
@@ -1802,6 +1803,7 @@ async fn run_sampling_request(
             .await?;
         }
         let mut draining_for_mailbox = false;
+        let mut published_sampling_progress = false;
         let err = match try_run_sampling_request(
             tool_runtime.clone(),
             Arc::clone(&sess),
@@ -1813,6 +1815,7 @@ async fn run_sampling_request(
             &prompt,
             cancellation_token.child_token(),
             &mut draining_for_mailbox,
+            &mut published_sampling_progress,
         )
         .await
         {
@@ -1834,6 +1837,13 @@ async fn run_sampling_request(
                 _ => err,
             },
         };
+
+        // A new sampling request cannot retract output, history, or tools
+        // from the interrupted response. Keep its original failure.
+        if published_sampling_progress {
+            record_sampling_content_filter_guidance(&sess, &step_context, &err).await;
+            return Err(err);
+        }
 
         let original_input = original_input.get_or_insert(prompt.input);
 
@@ -2328,7 +2338,8 @@ async fn handle_plan_segments(
     state: &mut PlanModeStreamState,
     item_id: &str,
     segments: Vec<ProposedPlanSegment>,
-) {
+) -> bool {
+    let mut published = false;
     for segment in segments {
         match segment {
             ProposedPlanSegment::Normal(delta) => {
@@ -2363,10 +2374,12 @@ async fn handle_plan_segments(
                 };
                 sess.send_event(turn_context, EventMsg::AgentMessageContentDelta(event))
                     .await;
+                published = true;
             }
             ProposedPlanSegment::ProposedPlanStart => {
-                if !state.plan_item_state.completed {
+                if !state.plan_item_state.completed && !state.plan_item_state.started {
                     state.plan_item_state.start(sess, turn_context).await;
+                    published = true;
                 }
             }
             ProposedPlanSegment::ProposedPlanDelta(delta) => {
@@ -2378,11 +2391,13 @@ async fn handle_plan_segments(
                         .plan_item_state
                         .push_delta(sess, turn_context, &delta)
                         .await;
+                    published = true;
                 }
             }
             ProposedPlanSegment::ProposedPlanEnd => {}
         }
     }
+    published
 }
 
 async fn emit_streamed_assistant_text_delta(
@@ -2391,9 +2406,9 @@ async fn emit_streamed_assistant_text_delta(
     plan_mode_state: Option<&mut PlanModeStreamState>,
     item_id: &str,
     parsed: ParsedAssistantTextDelta,
-) {
+) -> bool {
     if parsed.is_empty() {
-        return;
+        return false;
     }
     if !parsed.citations.is_empty() {
         // Citation extraction is intentionally local for now; we strip citations from display text
@@ -2401,13 +2416,11 @@ async fn emit_streamed_assistant_text_delta(
         let _citations = parsed.citations;
     }
     if let Some(state) = plan_mode_state {
-        if !parsed.plan_segments.is_empty() {
-            handle_plan_segments(sess, turn_context, state, item_id, parsed.plan_segments).await;
-        }
-        return;
+        return handle_plan_segments(sess, turn_context, state, item_id, parsed.plan_segments)
+            .await;
     }
     if parsed.visible_text.is_empty() {
-        return;
+        return false;
     }
     let event = AgentMessageContentDeltaEvent {
         thread_id: sess.thread_id.to_string(),
@@ -2417,6 +2430,7 @@ async fn emit_streamed_assistant_text_delta(
     };
     sess.send_event(turn_context, EventMsg::AgentMessageContentDelta(event))
         .await;
+    true
 }
 
 /// Flush buffered assistant text parser state when an assistant message item ends.
@@ -2437,9 +2451,10 @@ async fn flush_assistant_text_segments_all(
     turn_context: &TurnContext,
     mut plan_mode_state: Option<&mut PlanModeStreamState>,
     parsers: &mut AssistantMessageStreamParsers,
-) {
+) -> bool {
+    let mut published = false;
     for (item_id, parsed) in parsers.drain_finished() {
-        emit_streamed_assistant_text_delta(
+        published |= emit_streamed_assistant_text_delta(
             sess,
             turn_context,
             plan_mode_state.as_deref_mut(),
@@ -2448,6 +2463,7 @@ async fn flush_assistant_text_segments_all(
         )
         .await;
     }
+    published
 }
 
 /// Emit completion for plan items by parsing the finalized assistant message.
@@ -2664,6 +2680,7 @@ async fn try_run_sampling_request(
     prompt: &Prompt,
     cancellation_token: CancellationToken,
     draining_for_mailbox: &mut bool,
+    published_sampling_progress: &mut bool,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
     feedback_tags!(
@@ -2906,6 +2923,8 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::OutputItemDone(mut item) => {
+                // Completed items enter history and can immediately dispatch tools.
+                *published_sampling_progress = true;
                 assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
@@ -3099,6 +3118,9 @@ async fn try_run_sampling_request(
                         let mut seeded =
                             assistant_message_stream_parsers.seed_item_text(&item_id, &raw_text);
                         if let TurnItem::AgentMessage(agent_message) = &mut turn_item {
+                            if !plan_mode && !seeded.visible_text.is_empty() {
+                                *published_sampling_progress = true;
+                            }
                             agent_message.content =
                                 vec![codex_protocol::items::AgentMessageContent::Text {
                                     text: if plan_mode {
@@ -3120,6 +3142,9 @@ async fn try_run_sampling_request(
                                 .pending_agent_message_items
                                 .insert(item_id, turn_item.clone());
                         } else {
+                            if !matches!(turn_item, TurnItem::AgentMessage(_)) {
+                                *published_sampling_progress = true;
+                            }
                             sess.emit_turn_item_started(&turn_context, &turn_item).await;
                         }
                         if let (Some(state), Some(item_id), Some(parsed)) = (
@@ -3127,7 +3152,7 @@ async fn try_run_sampling_request(
                             seeded_item_id.as_deref(),
                             seeded_parsed,
                         ) {
-                            emit_streamed_assistant_text_delta(
+                            *published_sampling_progress |= emit_streamed_assistant_text_delta(
                                 &sess,
                                 &turn_context,
                                 Some(state),
@@ -3203,6 +3228,7 @@ async fn try_run_sampling_request(
                 end_turn,
             } => {
                 response_completed = true;
+                *published_sampling_progress = true;
                 request_token_usage = token_usage.clone();
                 sess.services
                     .analytics_events_client
@@ -3259,7 +3285,7 @@ async fn try_run_sampling_request(
                     let item_id = active.id();
                     if matches!(active, TurnItem::AgentMessage(_)) {
                         let parsed = assistant_message_stream_parsers.parse_delta(&item_id, &delta);
-                        emit_streamed_assistant_text_delta(
+                        *published_sampling_progress |= emit_streamed_assistant_text_delta(
                             &sess,
                             &turn_context,
                             plan_mode_state.as_mut(),
@@ -3268,6 +3294,7 @@ async fn try_run_sampling_request(
                         )
                         .await;
                     } else {
+                        *published_sampling_progress |= !delta.is_empty();
                         let event = AgentMessageContentDeltaEvent {
                             thread_id: sess.thread_id.to_string(),
                             turn_id: turn_context.sub_id.clone(),
@@ -3296,6 +3323,7 @@ async fn try_run_sampling_request(
                     None => active_call_id.clone(),
                 };
                 if let Some(event) = consumer.consume_diff(turn_context.as_ref(), call_id, &delta) {
+                    *published_sampling_progress = true;
                     sess.send_event(&turn_context, event).await;
                 }
             }
@@ -3310,6 +3338,7 @@ async fn try_run_sampling_request(
                     if !active_item_is_streaming_to_client {
                         continue;
                     }
+                    *published_sampling_progress |= !delta.is_empty();
                     let event = ReasoningContentDeltaEvent {
                         thread_id: sess.thread_id.to_string(),
                         turn_id: turn_context.sub_id.clone(),
@@ -3355,6 +3384,7 @@ async fn try_run_sampling_request(
                 if !active_item_is_streaming_to_client || active.id() != item_id {
                     continue;
                 }
+                *published_sampling_progress |= !text.is_empty();
                 if summary_index > 0 {
                     sess.send_event(
                         &turn_context,
@@ -3383,6 +3413,7 @@ async fn try_run_sampling_request(
                     if !active_item_is_streaming_to_client {
                         continue;
                     }
+                    *published_sampling_progress |= !delta.is_empty();
                     let event = ReasoningRawContentDeltaEvent {
                         thread_id: sess.thread_id.to_string(),
                         turn_id: turn_context.sub_id.clone(),
@@ -3415,7 +3446,7 @@ async fn try_run_sampling_request(
         })
         .await;
     }
-    flush_assistant_text_segments_all(
+    *published_sampling_progress |= flush_assistant_text_segments_all(
         &sess,
         &turn_context,
         plan_mode_state.as_mut(),
