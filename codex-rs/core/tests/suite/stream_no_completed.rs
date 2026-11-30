@@ -170,6 +170,73 @@ async fn close_after_output_does_not_retry(item_completed: bool) -> anyhow::Resu
     Ok(())
 }
 
+#[test_case::test_case(false; "empty_start_can_retry")]
+#[test_case::test_case(true; "raw_delta_preserves_failure")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_during_reasoning(release_delta: bool) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut interrupted = vec![
+        responses::ev_response_created("resp_interrupted"),
+        responses::ev_reasoning_item_added("reasoning", &[]),
+    ];
+    if release_delta {
+        interrupted.push(responses::ev_reasoning_text_delta("reasoning content"));
+    }
+    let server = responses::start_mock_server().await;
+    let mut attempts = vec![responses::sse(interrupted)];
+    if !release_delta {
+        attempts.push(responses::sse(vec![
+            responses::ev_response_created("resp_next"),
+            responses::ev_assistant_message("msg_next", "answer after retry"),
+            responses::ev_completed("resp_next"),
+        ]));
+    }
+    let requests = responses::mount_sse_sequence(&server, attempts).await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "answer once".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let mut reasoning = String::new();
+    let terminal = wait_for_event(&test.codex, |event| {
+        if let EventMsg::ReasoningRawContentDelta(delta) = event {
+            reasoning.push_str(&delta.delta);
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(terminal) = terminal else {
+        unreachable!("predicate guarantees a turn terminal");
+    };
+    if release_delta {
+        assert_eq!(reasoning, "reasoning content");
+        assert_eq!(
+            terminal.error.as_ref().map(|error| error.message.as_str()),
+            Some("stream disconnected before completion: stream closed before response.completed")
+        );
+        assert_eq!(requests.requests().len(), 1);
+    } else {
+        assert!(reasoning.is_empty());
+        assert_eq!(terminal.error, None);
+        assert_eq!(
+            terminal.last_agent_message.as_deref(),
+            Some("answer after retry")
+        );
+        assert_eq!(requests.requests().len(), 2);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_close_after_output_does_not_fall_back_to_http() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));

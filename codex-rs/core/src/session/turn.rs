@@ -3142,9 +3142,15 @@ async fn try_run_sampling_request(
                                 .pending_agent_message_items
                                 .insert(item_id, turn_item.clone());
                         } else {
-                            if !matches!(turn_item, TurnItem::AgentMessage(_)) {
-                                *published_sampling_progress = true;
-                            }
+                            *published_sampling_progress |= match &turn_item {
+                                TurnItem::AgentMessage(_) => false,
+                                TurnItem::Reasoning(reasoning) => reasoning
+                                    .summary_text
+                                    .iter()
+                                    .chain(&reasoning.raw_content)
+                                    .any(|text| !text.is_empty()),
+                                _ => true,
+                            };
                             sess.emit_turn_item_started(&turn_context, &turn_item).await;
                         }
                         if let (Some(state), Some(item_id), Some(parsed)) = (
@@ -3360,6 +3366,7 @@ async fn try_run_sampling_request(
                     if !active_item_is_streaming_to_client {
                         continue;
                     }
+                    *published_sampling_progress = true;
                     let event =
                         EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
                             item_id: active.id(),
@@ -3386,6 +3393,7 @@ async fn try_run_sampling_request(
                 }
                 *published_sampling_progress |= !text.is_empty();
                 if summary_index > 0 {
+                    *published_sampling_progress = true;
                     sess.send_event(
                         &turn_context,
                         EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
