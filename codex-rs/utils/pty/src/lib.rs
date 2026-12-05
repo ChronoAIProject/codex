@@ -64,6 +64,8 @@ mod spawn_helper;
 #[cfg(target_os = "linux")]
 mod spawn_helper_main;
 #[cfg(target_os = "linux")]
+mod tool_process_tree;
+#[cfg(target_os = "linux")]
 pub use spawn_helper::init_spawn_helper;
 
 #[cfg(all(test, target_os = "linux"))]

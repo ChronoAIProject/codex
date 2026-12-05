@@ -361,6 +361,7 @@ pub(crate) trait Sandboxable {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ToolCtx {
     pub session: Arc<Session>,
     pub step_context: Arc<StepContext>,

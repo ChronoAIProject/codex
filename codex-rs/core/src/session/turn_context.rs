@@ -322,6 +322,7 @@ pub(crate) struct NewTurnContextOptions {
 /// The context needed for a single turn of the thread.
 #[derive(Debug)]
 pub struct TurnContext {
+    pub(crate) tool_processes: Arc<crate::unified_exec::TurnProcesses>,
     pub(crate) sub_id: String,
     pub(crate) trace_id: Option<String>,
     /// Call state at turn creation; model requests use the `StepContext` snapshot.
@@ -423,6 +424,7 @@ impl TurnContext {
         extension_data.insert(self.skills_snapshot().as_ref().clone());
 
         Self {
+            tool_processes: Arc::default(),
             sub_id,
             trace_id: current_span_trace_id(),
             realtime_active: self.realtime_active,
@@ -837,6 +839,7 @@ impl TurnContext {
         let session_telemetry = step_settings.telemetry(&self.session_telemetry);
 
         Self {
+            tool_processes: Arc::clone(&self.tool_processes),
             sub_id: self.sub_id.clone(),
             trace_id: self.trace_id.clone(),
             realtime_active: self.realtime_active,
@@ -1123,6 +1126,7 @@ impl Session {
         ));
         extension_data.insert(skills_snapshot);
         TurnContext {
+            tool_processes: Arc::default(),
             sub_id,
             trace_id: current_span_trace_id(),
             realtime_active: false,

@@ -48,12 +48,13 @@ pub enum ChildFds<'a> {
     Inherited(&'a [i32]),
     /// Launch attachments, including CLOEXEC files, with ordinary PTY behavior.
     Attached(&'a [i32]),
+    ToolTree(&'a [i32]),
 }
 
 impl<'a> ChildFds<'a> {
     pub fn as_slice(self) -> &'a [i32] {
         match self {
-            Self::Inherited(fds) | Self::Attached(fds) => fds,
+            Self::Inherited(fds) | Self::Attached(fds) | Self::ToolTree(fds) => fds,
         }
     }
 }
@@ -160,6 +161,11 @@ pub async fn spawn_process(
     #[cfg(not(unix))]
     let _ = inherited_fds;
 
+    #[cfg(target_os = "linux")]
+    if matches!(inherited_fds, ChildFds::ToolTree(_)) {
+        return spawn_process_preserving_fds(program, args, cwd, env, arg0, size, inherited_fds)
+            .await;
+    }
     #[cfg(target_os = "linux")]
     if crate::spawn_helper::is_available()
         && inherited_fds.as_slice().is_empty()
@@ -332,7 +338,7 @@ async fn spawn_process_preserving_fds(
     let io = crate::unix_io::PtyIo::new(master.as_raw_fd())?;
     let uses_portable_status = match descriptors {
         ChildFds::Inherited(fds) => fds.is_empty(),
-        ChildFds::Attached(_) => true,
+        ChildFds::Attached(_) | ChildFds::ToolTree(_) => true,
     };
     let inherited_fds = descriptors.as_slice();
     let stdin_close_behavior = if uses_portable_status {
@@ -346,7 +352,7 @@ async fn spawn_process_preserving_fds(
         builder.get_shell()
     });
     #[cfg(target_os = "linux")]
-    let mut child = {
+    let (mut child, tree) = {
         let mut command = crate::Command::new(program);
         if let Some(shell) = &default_shell {
             // portable-pty supplies the login shell when SHELL is absent.
@@ -365,8 +371,16 @@ async fn spawn_process_preserving_fds(
         }
         command.stdout_file = Some(slave.try_clone()?.into());
         command.stderr_file = Some(slave.try_clone()?.into());
-        match crate::spawn_helper::spawn(&command, crate::spawn_helper::Setup::Pty).await? {
-            Some(child) => child,
+        let own_tree = matches!(descriptors, ChildFds::ToolTree(_));
+        match crate::spawn_helper::spawn_with_tree(
+            &command,
+            crate::spawn_helper::Setup::Pty,
+            own_tree,
+        )
+        .await?
+        {
+            Some(launch) => launch,
+            None if own_tree => anyhow::bail!("tool process tree supervision unavailable"),
             None if inherited_fds.is_empty() => {
                 // Free the first PTY before allocating its portable replacement.
                 drop(command);
@@ -381,10 +395,15 @@ async fn spawn_process_preserving_fds(
                 unsafe {
                     command.inner.pre_exec(configure_child_terminal);
                 }
-                command.spawn()?
+                (command.spawn()?, None)
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    let mut tree_proof = tree
+        .as_ref()
+        .map(crate::tool_process_tree::TreeControl::try_clone)
+        .transpose()?;
     #[cfg(not(target_os = "linux"))]
     let mut child = {
         let mut command = StdCommand::new(program);
@@ -437,6 +456,15 @@ async fn spawn_process_preserving_fds(
             Ok(status) => exit_code_from_status(status),
             Err(_) => -1,
         };
+        #[cfg(target_os = "linux")]
+        let code = if tree_proof
+            .as_mut()
+            .is_none_or(crate::tool_process_tree::TreeControl::confirmed)
+        {
+            code
+        } else {
+            -1
+        };
         wait_exit_status.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut guard) = wait_exit_code.lock() {
             *guard = Some(code);
@@ -456,9 +484,14 @@ async fn spawn_process_preserving_fds(
         },
     };
 
+    let terminator: Box<dyn ChildTerminator> = Box::new(RawPidTerminator { process_group_id });
+    #[cfg(target_os = "linux")]
+    let terminator = tree.map_or(terminator, |control| {
+        Box::new(control) as Box<dyn ChildTerminator>
+    });
     let handle = ProcessHandle::new(
         writer_tx,
-        Box::new(RawPidTerminator { process_group_id }),
+        terminator,
         reader_handle,
         Vec::new(),
         writer_handle,

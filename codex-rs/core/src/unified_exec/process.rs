@@ -253,19 +253,41 @@ impl UnifiedExecProcess {
         self.finish_termination();
     }
 
-    pub(super) async fn terminate_confirmed(&self) -> Result<(), UnifiedExecError> {
+    pub(super) fn confirmed_exit(&self) -> bool {
+        // A missing exit code or the waiter's infrastructure-error sentinel
+        // carries no evidence that the native process was reaped.
         match &self.process_handle {
-            ProcessHandle::Local(process_handle) => process_handle.terminate(),
-            ProcessHandle::ExecServer(process_handle) => {
-                process_handle
-                    .terminate()
-                    .await
-                    .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
+            ProcessHandle::Local(process) => {
+                process.has_exited() && process.exit_code().is_some_and(|code| code >= 0)
+            }
+            ProcessHandle::ExecServer(_) => {
+                let state = self.state_rx.borrow();
+                state.has_exited && state.exit_code.is_some_and(|code| code >= 0)
             }
         }
-        self.signal_exit(self.exit_code());
-        self.finish_termination();
-        Ok(())
+    }
+
+    pub(super) async fn terminate_confirmed(&self) -> Result<(), UnifiedExecError> {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            if !self.confirmed_exit() {
+                match &self.process_handle {
+                    ProcessHandle::Local(process) => process.request_terminate(),
+                    ProcessHandle::ExecServer(process) => process
+                        .terminate()
+                        .await
+                        .map_err(|error| UnifiedExecError::process_failed(error.to_string()))?,
+                }
+                while !self.confirmed_exit() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            self.finish_termination();
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            UnifiedExecError::process_failed("tool process exit was not confirmed".to_owned())
+        })?
     }
 
     pub(super) async fn interrupt(&self) -> Result<(), UnifiedExecError> {

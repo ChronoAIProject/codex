@@ -8,8 +8,10 @@ use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -51,6 +53,11 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! 
             .map(str::parse::<i32>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let tree_fd = args
+            .next()
+            .and_then(|arg| arg.to_str()?.parse::<i32>().ok())
+            .filter(|fd| *fd == 0 || (*fd > 2 && *fd != control_fd))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let cwd = args
             .next()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -104,7 +111,22 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! 
         reported = true;
         #[cfg(test)]
         crate::spawn_helper_tests::pause_handshake("exec")?;
-        Err(command.exec())
+        if tree_fd != 0 {
+            if unsafe { libc::fcntl(tree_fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // The descriptor was passed by the spawning process and marked
+            // CLOEXEC along with the report socket before starting the tool.
+            let tree = unsafe { UnixStream::from_raw_fd(tree_fd) };
+            crate::tool_process_tree::supervise(
+                &mut command,
+                tree,
+                control.as_raw_fd(),
+                &inherited_fds,
+            )
+        } else {
+            Err(command.exec())
+        }
     })();
     if !reported {
         let _ = control.write_all(&[REPORT_PREFIX]);

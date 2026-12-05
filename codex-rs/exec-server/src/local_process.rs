@@ -429,7 +429,15 @@ impl LocalProcess {
             windows_sandbox: prepared.windows_sandbox_spawn_request(),
             tty: params.tty,
             stdin_open: params.tty || params.pipe_stdin,
-            inherited_fds: codex_utils_pty::ChildFds::Attached(&inherited_fds),
+            inherited_fds: if params
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.tool_call_id.is_some())
+            {
+                codex_utils_pty::ChildFds::ToolTree(&inherited_fds)
+            } else {
+                codex_utils_pty::ChildFds::Attached(&inherited_fds)
+            },
         })
         .await;
         #[cfg(unix)]

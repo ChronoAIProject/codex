@@ -117,6 +117,20 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
             request.inherited_fds,
         )
         .await
+    } else if matches!(
+        request.inherited_fds,
+        codex_utils_pty::ChildFds::ToolTree(_)
+    ) {
+        codex_utils_pty::pipe::spawn_owned_tree(
+            program.as_ref(),
+            args,
+            request.cwd,
+            request.env,
+            request.arg0,
+            request.inherited_fds.as_slice(),
+            request.stdin_open,
+        )
+        .await
     } else if request.stdin_open {
         codex_utils_pty::pipe::spawn_process(
             program,

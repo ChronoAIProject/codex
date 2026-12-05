@@ -98,7 +98,7 @@ async fn descriptor_capture_pressure_falls_back_to_direct_spawn() -> anyhow::Res
                     &HashMap::new(),
                     &None,
                     stdin,
-                    &targets,
+                    crate::ChildFds::Inherited(&targets),
                 )
                 .await?
             }

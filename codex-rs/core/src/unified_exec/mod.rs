@@ -52,7 +52,9 @@ mod head_tail_buffer;
 mod oneshot;
 mod process;
 mod process_manager;
+mod turn_processes;
 pub(crate) use process_manager::exec_env_policy_from_shell_policy;
+pub(crate) use turn_processes::TurnProcesses;
 mod process_state;
 mod shell_snapshot;
 mod stdin_approval;
@@ -79,7 +81,7 @@ pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;
 
 const MAX_TRACE_ID_BYTES: usize = 256;
 
-fn trace_id(id: &str) -> Option<&str> {
+pub(crate) fn trace_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= MAX_TRACE_ID_BYTES).then_some(id)
 }
 

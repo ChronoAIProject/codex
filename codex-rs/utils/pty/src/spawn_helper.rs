@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::child_command::ChildDropPolicy;
+use crate::tool_process_tree::TreeControl;
 
 /// Setup that needs a fresh, single-threaded image before target exec.
 pub(crate) enum Setup {
@@ -71,10 +72,11 @@ pub(crate) fn is_available() -> bool {
 /// Start the helper and await target exec without blocking a runtime worker.
 /// Return `None` when registration, helper resource setup, or helper launch fails,
 /// preserving compatibility with callers and sandboxes that only permit the target.
-pub(crate) async fn spawn(
+pub(crate) async fn spawn_with_tree(
     target: &crate::Command,
     setup: Setup,
-) -> io::Result<Option<crate::Child>> {
+    own_tree: bool,
+) -> io::Result<Option<(crate::Child, Option<TreeControl>)>> {
     target.validate()?;
     if !is_available() {
         return Ok(None);
@@ -98,6 +100,15 @@ pub(crate) async fn spawn(
         control.set_nonblocking(true)?;
         let control = tokio::net::UnixStream::from_std(control)?;
         let fd = helper_control.as_raw_fd();
+        let tree = own_tree.then(TreeControl::pair).transpose()?;
+        let (tree, child_tree) = match tree {
+            Some((tree, child)) => (
+                Some(tree),
+                Some(crate::child::posix::child_fd(child.into())?),
+            ),
+            None => (None, None),
+        };
+        let child_tree_fd = child_tree.as_ref().map_or(0, AsRawFd::as_raw_fd);
         let mut helper = crate::Command::new(HELPER_EXE);
         helper
             .arg(HELPER_ARG)
@@ -115,6 +126,7 @@ pub(crate) async fn spawn(
                     .collect::<Vec<_>>()
                     .join(","),
             )
+            .arg(child_tree_fd.to_string())
             .arg(settings.get_current_dir().unwrap_or_else(|| Path::new(".")))
             .arg(settings.get_program())
             .arg(target.arg0.as_deref().unwrap_or(settings.get_program()))
@@ -137,9 +149,12 @@ pub(crate) async fn spawn(
             .transpose()?;
         helper.inherited_fds = target.inherited_fds.clone();
         helper.inherited_fds.push(fd);
-        Ok((control, helper, helper_control))
+        if child_tree_fd != 0 {
+            helper.inherited_fds.push(child_tree_fd);
+        }
+        Ok((control, helper, helper_control, tree, child_tree))
     })();
-    let (mut control, helper, helper_control) = match prepared {
+    let (mut control, helper, helper_control, tree, child_tree) = match prepared {
         Ok(prepared) => prepared,
         Err(_) => return Ok(None),
     };
@@ -151,9 +166,13 @@ pub(crate) async fn spawn(
     };
     drop(helper);
     drop(helper_control);
+    drop(child_tree);
     // All inherited descriptors were passed to the helper synchronously, before
     // the first suspension. The caller can now close its copies safely.
-    let mut starting = StartingChild(Some(child));
+    let mut starting = StartingChild {
+        child: Some(child),
+        own_tree,
+    };
     let sent = async {
         control
             .write_all(&(environment.len() as u32).to_le_bytes())
@@ -181,15 +200,32 @@ pub(crate) async fn spawn(
     }
     sent?;
     received?;
-    Ok(starting.0.take())
+    Ok(starting.child.take().map(|child| (child, tree)))
+}
+
+#[cfg(test)]
+pub(crate) async fn spawn(
+    target: &crate::Command,
+    setup: Setup,
+) -> io::Result<Option<crate::Child>> {
+    Ok(spawn_with_tree(target, setup, false)
+        .await?
+        .map(|(child, _)| child))
 }
 
 /// Kill incomplete launches on cancellation; the shared child still owns reaping.
-struct StartingChild(Option<crate::Child>);
+struct StartingChild {
+    child: Option<crate::Child>,
+    own_tree: bool,
+}
 
 impl Drop for StartingChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.as_ref().and_then(crate::Child::id) {
+        // A tree supervisor drains on socket closure. Killing it directly
+        // would surrender custody of the very descendants being fenced.
+        if !self.own_tree
+            && let Some(pid) = self.child.as_ref().and_then(crate::Child::id)
+        {
             // SAFETY: The child retains this unreaped PID. Kill covers both sides
             // of setsid and the window after target exec but before acknowledgement.
             unsafe {

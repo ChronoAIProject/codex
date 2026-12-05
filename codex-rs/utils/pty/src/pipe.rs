@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::ChildFds;
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
 use crate::process::ProcessSignal;
@@ -137,14 +138,16 @@ async fn spawn_process_with_stdin_mode(
     env: &HashMap<String, String>,
     arg0: &Option<String>,
     stdin_mode: PipeStdinMode,
-    inherited_fds: &[i32],
+    descriptors: ChildFds<'_>,
 ) -> Result<SpawnedProcess> {
     if program.is_empty() {
         anyhow::bail!("missing program for pipe spawn");
     }
 
     #[cfg(not(unix))]
-    let _ = inherited_fds;
+    let _ = descriptors;
+    #[cfg(target_os = "linux")]
+    let own_tree = matches!(descriptors, ChildFds::ToolTree(_));
 
     let mut command = Command::new(program);
     #[cfg(unix)]
@@ -155,7 +158,7 @@ async fn spawn_process_with_stdin_mode(
     command
         .process_mode(ProcessMode::NewSession)
         .descriptor_policy(DescriptorPolicy::Explicit)
-        .inherit_fds(inherited_fds);
+        .inherit_fds(descriptors.as_slice());
     #[cfg(target_os = "linux")]
     command.terminate_on_parent_death();
     #[cfg(not(unix))]
@@ -173,11 +176,22 @@ async fn spawn_process_with_stdin_mode(
     #[cfg(windows)]
     let job = crate::win::JobObject::create().map(Arc::new);
     #[cfg(target_os = "linux")]
-    let mut child =
-        match crate::spawn_helper::spawn(&command, crate::spawn_helper::Setup::Pipe).await? {
-            Some(child) => child,
-            None => command.spawn()?,
-        };
+    let (mut child, tree) = match crate::spawn_helper::spawn_with_tree(
+        &command,
+        crate::spawn_helper::Setup::Pipe,
+        own_tree,
+    )
+    .await?
+    {
+        Some(launch) => launch,
+        None if own_tree => anyhow::bail!("tool process tree supervision unavailable"),
+        None => (command.spawn()?, None),
+    };
+    #[cfg(target_os = "linux")]
+    let mut tree_proof = tree
+        .as_ref()
+        .map(crate::tool_process_tree::TreeControl::try_clone)
+        .transpose()?;
     #[cfg(not(target_os = "linux"))]
     let mut child = command.spawn()?;
     #[cfg(windows)]
@@ -283,6 +297,15 @@ async fn spawn_process_with_stdin_mode(
             }
             Err(_) => -1,
         };
+        #[cfg(target_os = "linux")]
+        let code = if tree_proof
+            .as_mut()
+            .is_none_or(crate::tool_process_tree::TreeControl::confirmed)
+        {
+            code
+        } else {
+            -1
+        };
         wait_exit_status.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut guard) = wait_exit_code.lock() {
             *guard = Some(code);
@@ -290,14 +313,19 @@ async fn spawn_process_with_stdin_mode(
         let _ = exit_tx.send(code);
     });
 
+    let terminator: Box<dyn ChildTerminator> = Box::new(PipeChildTerminator {
+        #[cfg(windows)]
+        windows: windows_terminator,
+        #[cfg(unix)]
+        process_group_id,
+    });
+    #[cfg(target_os = "linux")]
+    let terminator = tree.map_or(terminator, |control| {
+        Box::new(control) as Box<dyn ChildTerminator>
+    });
     let handle = ProcessHandle::new(
         writer_tx,
-        Box::new(PipeChildTerminator {
-            #[cfg(windows)]
-            windows: windows_terminator,
-            #[cfg(unix)]
-            process_group_id,
-        }),
+        terminator,
         reader_handle,
         reader_abort_handles,
         writer_handle,
@@ -333,7 +361,7 @@ pub async fn spawn_process(
         env,
         arg0,
         PipeStdinMode::Piped,
-        inherited_fds,
+        ChildFds::Inherited(inherited_fds),
     )
     .await
 }
@@ -356,7 +384,33 @@ pub async fn spawn_process_no_stdin(
         env,
         arg0,
         PipeStdinMode::Null,
-        inherited_fds,
+        ChildFds::Inherited(inherited_fds),
+    )
+    .await
+}
+
+pub async fn spawn_owned_tree(
+    program: &OsStr,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    arg0: &Option<String>,
+    inherited_fds: &[i32],
+    stdin_open: bool,
+) -> Result<SpawnedProcess> {
+    let stdin = if stdin_open {
+        PipeStdinMode::Piped
+    } else {
+        PipeStdinMode::Null
+    };
+    spawn_process_with_stdin_mode(
+        program,
+        args,
+        cwd,
+        env,
+        arg0,
+        stdin,
+        ChildFds::ToolTree(inherited_fds),
     )
     .await
 }

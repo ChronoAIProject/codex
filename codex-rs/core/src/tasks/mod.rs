@@ -565,19 +565,21 @@ impl Session {
 
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
         let mut aborted_turn = false;
+        let mut settled = true;
         let mut active_turn_to_clear = None;
         if let Some(mut active_turn) = self.take_active_turn(&reason).await {
             let task = active_turn.task.take();
             aborted_turn = task.is_some();
             if let Some(task) = task {
-                self.handle_task_abort(
-                    task,
-                    reason.clone(),
-                    &active_turn.turn_state,
-                    /*error*/ None,
-                    TurnInterruption::Ordinary,
-                )
-                .await;
+                settled = self
+                    .handle_task_abort(
+                        task,
+                        reason.clone(),
+                        &active_turn.turn_state,
+                        /*error*/ None,
+                        TurnInterruption::Ordinary,
+                    )
+                    .await;
             }
             if aborted_turn {
                 active_turn_to_clear = Some(active_turn);
@@ -589,7 +591,7 @@ impl Session {
             // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
             self.input_queue.clear_pending(&active_turn).await;
         }
-        if reason == TurnAbortReason::Interrupted && aborted_turn {
+        if reason == TurnAbortReason::Interrupted && aborted_turn && settled {
             self.maybe_start_turn_for_pending_work().await;
         }
     }
@@ -635,7 +637,7 @@ impl Session {
         interruption: TurnInterruption,
     ) {
         let task = active_turn.task.take();
-        if let Some(task) = task {
+        let settled = if let Some(task) = task {
             self.handle_task_abort(
                 task,
                 reason.clone(),
@@ -643,13 +645,15 @@ impl Session {
                 error,
                 interruption,
             )
-            .await;
-        }
+            .await
+        } else {
+            true
+        };
         // Let interrupted tasks observe cancellation before dropping pending approvals, or an
         // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
         self.input_queue.clear_pending(&active_turn).await;
 
-        if reason == TurnAbortReason::Interrupted {
+        if reason == TurnAbortReason::Interrupted && settled {
             self.maybe_start_turn_for_pending_work().await;
         }
     }
@@ -861,7 +865,11 @@ impl Session {
         };
         let event = if let Some(reason) = abort_reason {
             if reason == TurnAbortReason::Interrupted {
+                turn_context.tool_processes.fence();
                 run_turn_interrupt_hooks(self, &turn_context, &turn_state).await;
+                if !Self::reap_interrupted_tools(&turn_context).await {
+                    return;
+                }
             }
             self.emit_turn_abort_lifecycle(reason.clone(), turn_context.extension_data.as_ref())
                 .await;
@@ -984,6 +992,16 @@ impl Session {
             .await
     }
 
+    async fn reap_interrupted_tools(turn: &TurnContext) -> bool {
+        match turn.tool_processes.reap().await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(turn_id = crate::unified_exec::trace_id(&turn.sub_id), %error, "interrupted turn tool cleanup is unconfirmed");
+                false
+            }
+        }
+    }
+
     async fn handle_task_abort(
         self: &Arc<Self>,
         mut task: RunningTask,
@@ -991,12 +1009,20 @@ impl Session {
         turn_state: &Mutex<TurnState>,
         error: Option<ErrorEvent>,
         interruption: TurnInterruption,
-    ) {
+    ) -> bool {
         let sub_id = task.turn_context.sub_id.clone();
+        if reason == TurnAbortReason::Interrupted {
+            task.turn_context.tool_processes.fence();
+        }
         if task.cancellation_token.is_cancelled() {
+            if reason == TurnAbortReason::Interrupted
+                && !Self::reap_interrupted_tools(&task.turn_context).await
+            {
+                return false;
+            }
             self.emit_turn_abort_lifecycle(reason, task.turn_context.extension_data.as_ref())
                 .await;
-            return;
+            return true;
         }
 
         trace!(task_kind = ?task.kind, sub_id, "aborting running task");
@@ -1075,6 +1101,11 @@ impl Session {
 
         let interrupt_hook_dispatched = reason == TurnAbortReason::Interrupted
             && run_turn_interrupt_hooks(self, &task.turn_context, turn_state).await;
+        if reason == TurnAbortReason::Interrupted
+            && !Self::reap_interrupted_tools(&task.turn_context).await
+        {
+            return false;
+        }
 
         let started_at = task
             .turn_context
@@ -1132,7 +1163,7 @@ impl Session {
                         /*persist*/ false,
                     )
                     .await;
-                    return;
+                    return true;
                 }
                 Err(error) => warn!(%error, "could not materialize exact stop history"),
             }
@@ -1150,9 +1181,13 @@ impl Session {
             })
             .await;
         }
+        true
     }
 }
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod interrupt_reap_tests;

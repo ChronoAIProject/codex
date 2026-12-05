@@ -558,7 +558,6 @@ impl UnifiedExecProcessManager {
             metrics_sidecar,
             permissions,
         } = attempt;
-        let process = Arc::new(process);
         if let Some(completion) = completion.as_ref() {
             let _ = completion.process.set(Arc::clone(&process));
         }
@@ -1311,11 +1310,15 @@ impl UnifiedExecProcessManager {
         network_proxy_launch: Option<codex_network_proxy::RemoteNetworkProxyLaunchConfig>,
         environment_id: Option<&str>,
         exec_server_env_config: Option<ExecServerEnvConfig>,
-        shell_snapshot: Option<codex_exec_server::ShellSnapshotRequest>,
+        shell_snapshots: (
+            Option<codex_exec_server::ShellSnapshotRequest>,
+            Option<Arc<crate::shell_snapshot::ShellSnapshotFile>>,
+        ),
         windows_sandbox_proxy_settings_mode: codex_sandboxing::WindowsSandboxProxySettingsMode,
         tty: bool,
         environment: &codex_exec_server::Environment,
-    ) -> Result<UnifiedExecProcess, ToolError> {
+    ) -> Result<Arc<UnifiedExecProcess>, ToolError> {
+        let (shell_snapshot, local_shell_snapshot) = shell_snapshots;
         let mut request = if environment.is_remote() || shell_snapshot.is_some() {
             attempt.env_for_exec_server(command, options).await
         } else {
@@ -1334,25 +1337,42 @@ impl UnifiedExecProcessManager {
         request.exec_server_network_proxy = network_proxy_launch;
         request.exec_server_env_config = exec_server_env_config;
         request.exec_server_shell_snapshot = shell_snapshot;
-        self.open_session_with_prepared_exec_env(
-            process_id,
-            &request,
-            Some(tool_ctx),
-            windows_sandbox_proxy_settings_mode,
-            network_policy_decider,
-            tty,
-            environment,
-        )
-        .await
-        .map_err(|err| match err {
-            UnifiedExecError::SandboxDenied { output, .. } => {
-                ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {
-                    output: Box::new(output),
-                    network_policy_decision: None,
-                }))
-            }
-            other => ToolError::Rejected(other.to_string()),
-        })
+        let tool_processes = Arc::clone(&tool_ctx.step_context.turn.tool_processes);
+        let tool_ctx = tool_ctx.clone();
+        let environment = environment.clone();
+        tool_processes
+            .launch(
+                tool_ctx.cancellation_token.clone(),
+                !environment.is_remote(),
+                async move {
+                    let mut process = tool_ctx
+                        .session
+                        .services
+                        .unified_exec_manager
+                        .open_session_with_prepared_exec_env(
+                            process_id,
+                            &request,
+                            Some(&tool_ctx),
+                            windows_sandbox_proxy_settings_mode,
+                            network_policy_decider,
+                            tty,
+                            &environment,
+                        )
+                        .await?;
+                    process._shell_snapshot = local_shell_snapshot;
+                    Ok(process)
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                UnifiedExecError::SandboxDenied { output, .. } => {
+                    ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {
+                        output: Box::new(output),
+                        network_policy_decision: None,
+                    }))
+                }
+                other => ToolError::Rejected(other.to_string()),
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1465,7 +1485,11 @@ impl UnifiedExecProcessManager {
             windows_sandbox,
             tty,
             stdin_open: tty,
-            inherited_fds: codex_utils_pty::ChildFds::Inherited(&[]),
+            inherited_fds: if tool_ctx.is_some() {
+                codex_utils_pty::ChildFds::ToolTree(&[])
+            } else {
+                codex_utils_pty::ChildFds::Inherited(&[])
+            },
         })
         .await;
         let spawned =
