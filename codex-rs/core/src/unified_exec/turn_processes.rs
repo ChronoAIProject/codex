@@ -19,6 +19,7 @@ pub(crate) struct TurnProcesses {
 struct Launches {
     fenced: bool,
     starting: usize,
+    reaping_registered: bool,
     processes: Vec<Arc<UnifiedExecProcess>>,
     uncertain: bool,
 }
@@ -51,8 +52,33 @@ impl TurnProcesses {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn fence(&self) {
-        self.lock().fenced = true;
+    pub(crate) fn fence(self: &Arc<Self>) {
+        let registered = {
+            let mut launches = self.lock();
+            if launches.fenced {
+                return;
+            }
+            launches.fenced = true;
+            if launches.processes.is_empty() {
+                return;
+            }
+            launches.reaping_registered = true;
+            launches.processes.clone()
+        };
+        let turn = Arc::clone(self);
+        // Registration and fencing share the lock. This task owns the trees
+        // already registered, and each later registration reaps its own tree.
+        // Keep cleanup alive if the interrupt waiter times out or is dropped.
+        tokio::spawn(async move {
+            futures::future::join_all(registered.into_iter().map(|process| async move {
+                if let Err(error) = process.terminate_confirmed().await {
+                    tracing::warn!(%error, "registered turn tool cleanup is unconfirmed");
+                }
+            }))
+            .await;
+            turn.lock().reaping_registered = false;
+            turn.changed.notify_waiters();
+        });
     }
 
     pub(crate) async fn launch(
@@ -113,56 +139,48 @@ impl TurnProcesses {
         .map_err(|error| UnifiedExecError::create_process(error.to_string()))?
     }
 
-    pub(crate) async fn reap(&self) -> Result<(), UnifiedExecError> {
+    pub(crate) async fn reap(self: &Arc<Self>) -> Result<(), UnifiedExecError> {
         self.reap_with_deadline(REAP_TIMEOUT).await
     }
 
-    async fn snapshot_after_spawns(&self) -> (Vec<Arc<UnifiedExecProcess>>, bool) {
+    async fn wait_for_reaps(&self) -> Result<(), UnifiedExecError> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let launches = self.lock();
-                if launches.starting == 0 {
-                    return (launches.processes.clone(), launches.uncertain);
+                let mut launches = self.lock();
+                if launches.starting == 0 && !launches.reaping_registered {
+                    if launches.uncertain
+                        || launches
+                            .processes
+                            .iter()
+                            .any(|process| !process.confirmed_exit())
+                    {
+                        return Err(UnifiedExecError::process_failed(
+                            "tool process-tree finality is unconfirmed".to_owned(),
+                        ));
+                    }
+                    launches.processes.clear();
+                    return Ok(());
                 }
             }
             changed.await;
         }
     }
 
-    async fn reap_with_deadline(&self, timeout: Duration) -> Result<(), UnifiedExecError> {
+    async fn reap_with_deadline(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Result<(), UnifiedExecError> {
         self.fence();
-        tokio::time::timeout(timeout, async {
-            let (processes, uncertain) = self.snapshot_after_spawns().await;
-            let mut results = futures::stream::FuturesUnordered::new();
-            for process in &processes {
-                results.push(process.terminate_confirmed());
-            }
-            use futures::StreamExt as _;
-            let mut error = uncertain.then(|| {
+        tokio::time::timeout(timeout, self.wait_for_reaps())
+            .await
+            .map_err(|_| {
                 UnifiedExecError::process_failed(
-                    "tool process-tree finality is unconfirmed".to_owned(),
+                    "turn tool processes did not exit before the cancellation deadline".to_owned(),
                 )
-            });
-            while let Some(result) = results.next().await {
-                if let Err(failure) = result {
-                    error.get_or_insert(failure);
-                }
-            }
-            if let Some(error) = error {
-                return Err(error);
-            }
-            self.lock().processes.clear();
-            Ok(())
-        })
-        .await
-        .map_err(|_| {
-            UnifiedExecError::process_failed(
-                "turn tool processes did not exit before the cancellation deadline".to_owned(),
-            )
-        })?
+            })?
     }
 }
 
