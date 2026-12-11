@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 120
     env:
       CODEX_REPO_ROOT: ${{ github.workspace }}
-      SOURCE_SHA: e3af6fa0cd3adf5384eb0ee73c10464bef947d6b
+      SOURCE_SHA: 71dd0da24a45b8e477f0e15f9d86119532dc1dc4
       TARGET: ${{ matrix.target }}
       AWS_LC_SYS_NO_JITTER_ENTROPY: '1'
       CARGO_INCREMENTAL: '0'
