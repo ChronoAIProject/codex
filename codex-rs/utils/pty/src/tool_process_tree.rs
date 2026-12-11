@@ -163,7 +163,6 @@ fn drain(
     control: &mut UnixStream,
     child_events: RawFd,
 ) -> io::Result<ExitStatus> {
-    let children = format!("/proc/self/task/{}/children", std::process::id());
     let mut leader_exit = None;
     let mut cancel = None;
     loop {
@@ -222,11 +221,7 @@ fn drain(
             }
         });
         if let Some(signal) = signal {
-            for child in fs::read_to_string(&children)?.split_whitespace() {
-                let pid = child.parse::<libc::pid_t>().map_err(io::Error::other)?;
-                if pid <= 0 {
-                    return Err(io::Error::other("invalid tool child process ID"));
-                }
+            for pid in children()? {
                 // SAFETY: a direct child cannot recycle its PID until this
                 // single-threaded subreaper waits for it again.
                 if unsafe { libc::kill(pid, signal) } != 0 {
@@ -239,6 +234,32 @@ fn drain(
         }
         wait_for_change(control.as_raw_fd(), child_events, cancel.is_some())?;
     }
+}
+
+/// Direct children of this process, adopted descendants included.
+///
+/// Every procfs lists each process's parent in `stat`. The per-task `children`
+/// file is a kernel build option that sandbox guest kernels may leave out.
+fn children() -> io::Result<Vec<libc::pid_t>> {
+    let parent = std::process::id().to_string();
+    let mut children = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        // A process that exits during the scan has no record left to read.
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name may itself hold spaces and parentheses, so the
+        // state and parent fields are located after its final delimiter.
+        let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
+        if pid > 0 && fields.split_whitespace().nth(1) == Some(parent.as_str()) {
+            children.push(pid);
+        }
+    }
+    Ok(children)
 }
 
 #[cfg(test)]

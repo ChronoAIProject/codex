@@ -84,3 +84,36 @@ async fn verify_tree_reap(tty: bool) -> anyhow::Result<()> {
     assert!(tokio::time::timeout(Duration::from_secs(2), prior.exit_rx).await?? >= 0);
     Ok(())
 }
+
+#[test]
+fn children_are_read_from_process_records() -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::process::Stdio;
+
+    // The kernel names a script's process after its file, so this child's
+    // record carries the delimiters that surround the name field.
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("a) 1 (b");
+    std::fs::write(&script, "#!/bin/sh\nread _\n")?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let mut named = Command::new(&script).stdin(Stdio::piped()).spawn()?;
+    let mut plain = Command::new("/bin/sh")
+        .args(["-c", "read _"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let ids = [named.id() as libc::pid_t, plain.id() as libc::pid_t];
+
+    let listed = super::children()?;
+    assert!(ids.iter().all(|id| listed.contains(id)), "{listed:?}");
+    assert!(!listed.contains(&(std::process::id() as libc::pid_t)));
+
+    for child in [&mut named, &mut plain] {
+        child.stdin.take().map(|mut input| input.write_all(b"\n"));
+        child.wait()?;
+    }
+    let listed = super::children()?;
+    assert!(ids.iter().all(|id| !listed.contains(id)), "{listed:?}");
+    Ok(())
+}
