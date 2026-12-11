@@ -249,13 +249,19 @@ fn children() -> io::Result<Vec<libc::pid_t>> {
             continue;
         };
         // A process that exits during the scan has no record left to read.
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        // The command name may itself hold spaces and parentheses, so the
-        // state and parent fields are located after its final delimiter.
-        let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
-        if pid > 0 && fields.split_whitespace().nth(1) == Some(parent.as_str()) {
+        // The command name is arbitrary bytes and may itself hold spaces and
+        // parentheses, so the state and parent fields are located after its
+        // final delimiter.
+        let Some(name_end) = stat.iter().rposition(|byte| *byte == b')') else {
+            continue;
+        };
+        let mut fields = stat[name_end + 1..]
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty());
+        if pid > 0 && fields.nth(1) == Some(parent.as_bytes()) {
             children.push(pid);
         }
     }

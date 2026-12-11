@@ -87,15 +87,18 @@ async fn verify_tree_reap(tty: bool) -> anyhow::Result<()> {
 
 #[test]
 fn children_are_read_from_process_records() -> anyhow::Result<()> {
+    use std::ffi::OsStr;
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::process::Stdio;
 
     // The kernel names a script's process after its file, so this child's
-    // record carries the delimiters that surround the name field.
+    // record carries the delimiters that surround the name field and a byte
+    // that is not valid text.
     let directory = tempfile::tempdir()?;
-    let script = directory.path().join("a) 1 (b");
+    let script = directory.path().join(OsStr::from_bytes(b"a) 1 \xff (b"));
     std::fs::write(&script, "#!/bin/sh\nread _\n")?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     let mut named = Command::new(&script).stdin(Stdio::piped()).spawn()?;
