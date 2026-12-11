@@ -242,21 +242,34 @@ fn drain(
 /// file is a kernel build option that sandbox guest kernels may leave out.
 fn children() -> io::Result<Vec<libc::pid_t>> {
     let parent = std::process::id().to_string();
+    // A procfs of another PID namespace numbers processes differently. Its
+    // records must never select the processes this one signals.
+    if fs::read_link("/proc/self")?.as_os_str() != parent.as_str() {
+        return Err(io::Error::other("procfs is not of this PID namespace"));
+    }
     let mut children = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let name = entry?.file_name();
         let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
             continue;
         };
-        // A process that exits during the scan has no record left to read.
-        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
-            continue;
+        let stat = match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            // A process that exits during the scan has no record left to read.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            // An unreadable record may be a child that would go unsignalled.
+            Err(error) => return Err(error),
         };
         // The command name is arbitrary bytes and may itself hold spaces and
         // parentheses, so the state and parent fields are located after its
         // final delimiter.
         let Some(name_end) = stat.iter().rposition(|byte| *byte == b')') else {
-            continue;
+            return Err(io::Error::other("malformed process record"));
         };
         let mut fields = stat[name_end + 1..]
             .split(u8::is_ascii_whitespace)
