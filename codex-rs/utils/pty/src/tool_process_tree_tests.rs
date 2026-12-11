@@ -98,7 +98,8 @@ fn children_are_read_from_process_records() -> anyhow::Result<()> {
     // record carries the delimiters that surround the name field and a byte
     // that is not valid text.
     let directory = tempfile::tempdir()?;
-    let script = directory.path().join(OsStr::from_bytes(b"a) 1 \xff (b"));
+    let name = b"a) 1 \xff (b";
+    let script = directory.path().join(OsStr::from_bytes(name));
     std::fs::write(&script, "#!/bin/sh\nread _\n")?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     let mut named = Command::new(&script).stdin(Stdio::piped()).spawn()?;
@@ -107,6 +108,9 @@ fn children_are_read_from_process_records() -> anyhow::Result<()> {
         .stdin(Stdio::piped())
         .spawn()?;
     let ids = [named.id() as libc::pid_t, plain.id() as libc::pid_t];
+    // The scan below is only a parsing check while that name is in the record.
+    let record = std::fs::read(format!("/proc/{}/stat", named.id()))?;
+    assert!(record.windows(name.len()).any(|bytes| bytes == name));
 
     let listed = super::children()?;
     assert!(ids.iter().all(|id| listed.contains(id)), "{listed:?}");
