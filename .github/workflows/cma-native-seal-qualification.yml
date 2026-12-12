@@ -1,0 +1,165 @@
+name: CMA native seal qualification
+on:
+  push:
+    branches: [cma/qualify-required-mcp-window]
+    paths:
+      - .github/workflows/cma-native-seal-qualification.yml
+      - .github/scripts/cma-native-seal.test.cjs
+      - .github/scripts/cma-native-mcp-window.test.cjs
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      CODEX_REPO_ROOT: ${{ github.workspace }}
+      SOURCE_SHA: b297793476ee22e020fa0e7e10b23fea65cb9ba2
+      TARGET: ${{ matrix.target }}
+      AWS_LC_SYS_NO_JITTER_ENTROPY: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify native runner and exact producer source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git diff --exit-code "$SOURCE_SHA" HEAD -- codex-rs scripts third_party
+          printf 'STABLE_GIT_COMMIT=%s\n' "$SOURCE_SHA" >> "$GITHUB_ENV"
+          df -h .
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.14.0
+          use-cache: false
+      - name: Identify the compiler and runner image
+        id: inputs
+        working-directory: codex-rs
+        run: |
+          echo "compiler=$(rustc -vV | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Reuse locked dependency downloads
+        id: downloads
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.npm/_cacache
+          key: native-downloads-v1-${{ matrix.target }}-${{ hashFiles('codex-rs/Cargo.lock') }}
+      - name: Reuse matching native compiler outputs
+        id: compiled
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: |
+            codex-rs/target
+            ${{ runner.temp }}/codex-musl-tools-${{ matrix.target }}/*/prefix
+          key: native-objects-v1-${{ matrix.target }}-${{ steps.inputs.outputs.image }}-${{ steps.inputs.outputs.compiler }}-${{ env.SOURCE_SHA }}-${{ hashFiles('.github/workflows/cma-native-seal-qualification.yml', '.github/scripts/install-musl*.sh', '.github/actions/setup-rusty-v8/action.yml') }}
+      - name: Record cache results
+        run: |
+          echo "Dependency download cache hit: ${{ steps.downloads.outputs.cache-hit == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Native compiler output cache hit: ${{ steps.compiled.outputs.cache-hit == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Configure verified musl build inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/install-musl-build-tools.sh
+          command -v zstd >/dev/null || sudo apt-get install -y zstd
+          flag="CARGO_TARGET_${TARGET^^}_RUSTFLAGS"
+          flag="${flag//-/_}"
+          printf '%s=%s\n' "$flag" '-C relocation-model=static -C link-arg=-static' >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
+      - name: Test the tool process tree on native Linux
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p codex-utils-pty --target "$TARGET" tool_process_tree
+      - name: Compile matching bundled executables
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" --bin bwrap
+          release="target/$TARGET/release"
+          strip --strip-debug --strip-unneeded "$release/bwrap"
+          export CODEX_BWRAP_SHA256="$(sha256sum "$release/bwrap" | cut -d ' ' -f 1)"
+          cargo build --locked --release --target "$TARGET" --bin codex --bin codex-app-server --bin codex-code-mode-host --bin codex-responses-api-proxy
+          "$release/codex" --version
+          df -h .
+      - name: Stage matching native package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/candidate"
+          release="$GITHUB_WORKSPACE/codex-rs/target/$TARGET/release"
+          bash .github/scripts/build-codex-package-archive.sh --target "$TARGET" --bundle primary \
+            --entrypoint-dir "$release" --archive-dir "$RUNNER_TEMP/candidate"
+          (
+            cd "$RUNNER_TEMP/candidate"
+            sha256sum *.tar.gz *.tar.zst > SHA256SUMS
+            printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+          )
+          test "$("$release/codex" --version)" = 'codex-cli 0.165.0'
+          (cd "$RUNNER_TEMP/codex-package-$TARGET" && sha256sum bin/codex bin/codex-code-mode-host codex-resources/bwrap codex-path/rg) > "$RUNNER_TEMP/candidate/EXECUTABLE-SHA256SUMS"
+      - name: Assemble exact CMA ACP bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/cma"
+          git -C "$RUNNER_TEMP/cma" fetch --depth=1 https://github.com/ChronoAIProject/cma.git 3a7079a94f982f0edc7b51d860c3762ae674d88c
+          git -C "$RUNNER_TEMP/cma" checkout --detach FETCH_HEAD
+          source="$RUNNER_TEMP/cma/api/crates/layer3-adapter/src/codex"
+          npm ci --prefix "$RUNNER_TEMP/cma/api/crates/layer4-runtime/image/desktop-provider" --install-strategy=shallow --ignore-scripts --no-audit --no-fund
+          sudo mkdir -p /usr/local/lib/node_modules
+          sudo cp -a "$RUNNER_TEMP/cma/api/crates/layer4-runtime/image/desktop-provider/node_modules/@agentclientprotocol" /usr/local/lib/node_modules/
+          sudo chown -R "$(id -u):$(id -g)" /usr/local/lib/node_modules/@agentclientprotocol
+          for patch in persist_conversations subscription_auth managed_model_catalog runtime_observations required_access_tool session_commands agent_instructions turn_steering open_completion deferred_session_metadata session_open_overlap prompt_output_identity native_bound_dispatch; do
+            node "$source/$patch.cjs"
+          done
+          printf '%s  %s\n' '11c84d6c37f3b2e15020405a2301df3ed8c16ed2d9b05c3a3a43620bba78a7d4' /usr/local/lib/node_modules/@agentclientprotocol/codex-acp/dist/index.js | sha256sum -c -
+      - name: Verify real packaged producer on native Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/codex-package-$TARGET"
+          export CMA_CODEX_TEST_BINARY="$package/bin/codex"
+          export CMA_NATIVE_STOP_TRACE="$RUNNER_TEMP/candidate/native-stop-trace.json"
+          export CMA_CODEX_TEST_LEGACY_BINARY="$(find "$RUNNER_TEMP/cma/api/crates/layer4-runtime/image/desktop-provider/node_modules/@openai" -path '*/bin/codex' -type f -print -quit)"
+          test -x "$CMA_CODEX_TEST_BINARY"
+          test -x "$CMA_CODEX_TEST_LEGACY_BINARY"
+          test "$("$CMA_CODEX_TEST_BINARY" --version)" = 'codex-cli 0.165.0'
+          node --test .github/scripts/cma-native-seal.test.cjs | tee "$RUNNER_TEMP/candidate/native-tests.log"
+          node --test .github/scripts/cma-native-mcp-window.test.cjs | tee "$RUNNER_TEMP/candidate/native-window-tests.log"
+          sha256sum "$CMA_CODEX_TEST_BINARY" >> "$RUNNER_TEMP/candidate/native-tests.log"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cma-native-seal-${{ matrix.target }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 7
