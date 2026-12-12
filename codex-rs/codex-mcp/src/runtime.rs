@@ -904,6 +904,7 @@ pub struct McpRuntimeContext {
     ready_environments: HashMap<String, Arc<Environment>>,
     local_process_cwd: PathBuf,
     local_http_client: Arc<dyn HttpClient>,
+    cma_access_http_client: Arc<dyn HttpClient>,
 }
 
 /// Applies the local HTTP headers helper configured for an MCP server.
@@ -942,16 +943,24 @@ pub fn apply_http_headers_helper(
 
 impl McpRuntimeContext {
     pub fn new(environment_manager: Arc<EnvironmentManager>, local_process_cwd: PathBuf) -> Self {
-        let local_http_client = Arc::new(
-            RouteAwareHttpClient::new(environment_manager.http_client_factory().clone())
+        let local_client = |stream_window| -> Arc<dyn HttpClient> {
+            Arc::new(
+                RouteAwareHttpClient::new_with_stream_window(
+                    environment_manager.http_client_factory().clone(),
+                    stream_window,
+                )
                 .with_tls_backend_fallback(),
-        );
+            )
+        };
+        let local_http_client = local_client(None);
+        let cma_access_http_client = local_client(Some(1024));
         Self {
             environment_manager,
             environment_selections: Arc::default(),
             ready_environments: HashMap::new(),
             local_process_cwd,
             local_http_client,
+            cma_access_http_client,
         }
     }
 
@@ -1016,17 +1025,21 @@ impl McpRuntimeContext {
         config: &codex_config::McpServerConfig,
     ) -> Result<Arc<dyn HttpClient>, String> {
         let environment = self.resolve_server_environment(server_name, config)?;
-        self.http_client_for_server(config, environment.as_ref())
+        self.http_client_for_server(server_name, config, environment.as_ref())
     }
 
     pub(crate) fn http_client_for_server(
         &self,
+        server_name: &str,
         config: &codex_config::McpServerConfig,
         environment: Option<&Arc<Environment>>,
     ) -> Result<Arc<dyn HttpClient>, String> {
         let client = match environment {
             Some(environment) if environment.is_remote() => environment.get_http_client(),
-            Some(_) | None => self.local_http_client(),
+            _ if server_name == "cma_access" && config.required => {
+                Arc::clone(&self.cma_access_http_client)
+            }
+            _ => self.local_http_client(),
         };
         apply_http_headers_helper(client, config, self.local_process_cwd())
     }
@@ -1311,7 +1324,7 @@ mod tests {
                 .resolve_server_environment("http", &config)
                 .expect("local HTTP environment should resolve");
             let startup_client = runtime_context
-                .http_client_for_server(&config, resolved_environment.as_ref())
+                .http_client_for_server("http", &config, resolved_environment.as_ref())
                 .expect("startup local HTTP capability should resolve");
             let cloned_client = runtime_context
                 .clone()

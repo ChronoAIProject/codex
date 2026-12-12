@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCErrorError;
 use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestError;
@@ -80,18 +81,28 @@ pub(crate) struct RouteAwareHttpRequestRunner {
 
 impl RouteAwareHttpClient {
     pub fn new(http_client_factory: HttpClientFactory) -> Self {
+        Self::new_with_stream_window(http_client_factory, None)
+    }
+
+    pub fn new_with_stream_window(
+        http_client_factory: HttpClientFactory,
+        bytes: Option<u32>,
+    ) -> Self {
+        let builder = HttpClientBuilder::new()
+            .with_chatgpt_cloudflare_cookie_store()
+            .without_request_logging()
+            .http2_initial_stream_window_size(bytes);
         Self {
-            follow_redirects: RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(
+            follow_redirects: RouteAwareClientPool::with_builder(
                 http_client_factory.clone(),
-                // Delegated HTTP targets arbitrary endpoints; route class only labels diagnostics.
                 ClientRouteClass::Other,
+                builder.clone(),
             ),
-            stop_redirects:
-                RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_redirects_or_request_logging(
-                    http_client_factory,
-                    // Proxy routing comes from the factory, not this diagnostic-only route class.
-                    ClientRouteClass::Other,
-                ),
+            stop_redirects: RouteAwareClientPool::with_builder(
+                http_client_factory,
+                ClientRouteClass::Other,
+                builder.without_redirects(),
+            ),
         }
     }
 

@@ -1390,7 +1390,7 @@ pub(crate) async fn make_rmcp_client(
             http_headers_helper: _,
         } => {
             let http_client = runtime_context
-                .http_client_for_server(server.config(), resolved_environment.as_ref())
+                .http_client_for_server(server_name, server.config(), resolved_environment.as_ref())
                 .map_err(|error| StartupOutcomeError::from(anyhow!(error)))?;
             let http_client = maybe_with_openai_docs_source_attribution(&url, http_client);
             let executor_resolves_bearer_token = if !is_local_environment

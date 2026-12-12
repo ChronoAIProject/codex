@@ -35,6 +35,7 @@ use crate::with_chatgpt_cloudflare_cookie_store;
 #[derive(Clone)]
 pub struct HttpClientBuilder {
     http2_prior_knowledge: bool,
+    http2_stream_window: Option<u32>,
     pub(crate) default_headers: Option<HeaderMap>,
     follow_redirects: bool,
     pub(crate) redirect_observed: Option<Arc<AtomicBool>>,
@@ -108,6 +109,12 @@ impl HttpClientBuilder {
         self.http2_prior_knowledge = true;
         self
     }
+    /// Sets the initial per-stream receive credit in bytes for negotiated HTTP/2.
+    pub fn http2_initial_stream_window_size(mut self, bytes: Option<u32>) -> Self {
+        self.http2_stream_window = bytes;
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -379,7 +386,8 @@ impl HttpClientBuilder {
     }
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
-        let mut builder = reqwest::Client::builder();
+        let mut builder =
+            reqwest::Client::builder().http2_initial_stream_window_size(self.http2_stream_window);
         #[cfg(windows)]
         if let Some(path) = self.windows_proxy_pipe_path {
             builder = builder.windows_named_pipe(path);
@@ -424,6 +432,7 @@ impl Default for HttpClientBuilder {
     fn default() -> Self {
         Self {
             http2_prior_knowledge: false,
+            http2_stream_window: None,
             default_headers: None,
             follow_redirects: true,
             redirect_observed: None,
